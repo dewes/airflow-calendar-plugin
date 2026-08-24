@@ -252,7 +252,7 @@
                             else if (run.state === 'queued') dot.classList.add('dot-queued');
                             else dot.classList.add('dot-other');
 
-                            dot.title = `Status: ${run.state.toUpperCase()}\nData: ${run.date}`;
+                            dot.title = `Status: ${run.state.toUpperCase()}\nData: ${new Date(run.date).toLocaleString()}`;
                             dot.style.cursor = 'help';
 
                             historyContainer.appendChild(dot);

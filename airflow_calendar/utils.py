@@ -11,8 +11,21 @@ from airflow.utils import timezone
 
 from airflow_calendar.dag_colors import get_dag_color, load_dag_colors
 
+try:
+    # What Airflow itself schedules with when a DAG declares no timezone.
+    from airflow.settings import TIMEZONE as DEFAULT_TIMEZONE
+except ImportError:
+    DEFAULT_TIMEZONE = dt_timezone.utc
+
 IGNORED_DAGS = ["airflow_monitoring"]
 RUNS_COUNT = 5000
+
+
+def to_utc_naive(value):
+    """Airflow stores UTC; normalize aware/naive values to the same naive UTC space."""
+    if value.tzinfo is None:
+        return value
+    return value.astimezone(dt_timezone.utc).replace(tzinfo=None)
 
 
 def parse_timedelta_schedule(schedule):
@@ -84,12 +97,16 @@ def get_schedule_info(dag):
     return schedule
 
 
-def get_dag_task_count(session, dagbag, dag):
-    ser_dag = SerializedDagModel.get(dag.dag_id, session=session)
+def get_dag_task_count(ser_dag, dagbag, dag):
     if ser_dag:
         return len(ser_dag.dag.tasks)
     loaded_dag = dagbag.get_dag(dag.dag_id)
     return len(loaded_dag.tasks) if loaded_dag else 0
+
+
+def get_dag_timezone(ser_dag):
+    """Timezone the DAG is actually scheduled in. DagModel does not carry it."""
+    return getattr(getattr(ser_dag, 'dag', None), 'timezone', None) or DEFAULT_TIMEZONE
 
 
 def _format_duration(avg_seconds):
@@ -104,7 +121,7 @@ def _build_history_data(recent_runs, date_attr, limit=5):
             continue
         history.append({
             "state": run.state,
-            "date": run_date.strftime('%d/%m/%Y %H:%M'),
+            "date": to_utc_naive(run_date).isoformat() + 'Z',
         })
     return history
 
@@ -129,11 +146,13 @@ def _make_calendar_event(dag, event_time, avg_seconds, bg_color, border_color,
     }
 
 
-def _add_cron_events(events, dag, schedule, cron_start, cron_end, run_history,
+def _add_cron_events(events, dag, schedule, tz, cron_start, cron_end, run_history,
                      avg_seconds, bg_color, task_count, history_data):
-    cron = croniter(schedule, cron_start)
+    # ponytail: croniter owns the DST arithmetic; we only hand it an aware start.
+    local_start = cron_start.replace(tzinfo=dt_timezone.utc).astimezone(tz)
+    cron = croniter(schedule, local_start)
     for _ in range(RUNS_COUNT):
-        event_time = cron.get_next(datetime)
+        event_time = to_utc_naive(cron.get_next(datetime))
         if event_time > cron_end:
             break
 
@@ -154,7 +173,7 @@ def _timedelta_anchor_time(dag, recent_runs, date_attr):
         run_date = getattr(run, date_attr, None)
         if run_date is None:
             continue
-        run_time = run_date.replace(tzinfo=None)
+        run_time = to_utc_naive(run_date)
         if run_time <= now_naive:
             return run_time
 
@@ -163,11 +182,11 @@ def _timedelta_anchor_time(dag, recent_runs, date_attr):
         if run_date is None:
             continue
         # Airflow 2 may only have the next scheduled run before the first execution.
-        return run_date.replace(tzinfo=None)
+        return to_utc_naive(run_date)
 
     next_dagrun = getattr(dag, 'next_dagrun', None)
     if next_dagrun is not None:
-        return next_dagrun.replace(tzinfo=None)
+        return to_utc_naive(next_dagrun)
 
     return None
 
@@ -211,7 +230,8 @@ def build_calendar_events(session, dags, dagbag, date_col, date_attr):
         if dag.dag_id in IGNORED_DAGS:
             continue
 
-        task_count = get_dag_task_count(session, dagbag, dag)
+        ser_dag = SerializedDagModel.get(dag.dag_id, session=session)
+        task_count = get_dag_task_count(ser_dag, dagbag, dag)
         schedule = get_schedule_info(dag)
 
         dag_runs = session.query(DagRun).filter(
@@ -221,7 +241,7 @@ def build_calendar_events(session, dags, dagbag, date_col, date_attr):
         ).all()
 
         run_history = {
-            getattr(run, date_attr).replace(tzinfo=None, microsecond=0).isoformat(): run.state
+            to_utc_naive(getattr(run, date_attr)).replace(microsecond=0).isoformat(): run.state
             for run in dag_runs
         }
 
@@ -241,7 +261,8 @@ def build_calendar_events(session, dags, dagbag, date_col, date_attr):
         if schedule and isinstance(schedule, str) and croniter.is_valid(schedule):
             try:
                 _add_cron_events(
-                    events, dag, schedule, cron_start, cron_end,
+                    events, dag, schedule, get_dag_timezone(ser_dag),
+                    cron_start, cron_end,
                     run_history, avg_seconds, bg_color,
                     task_count, history_data,
                 )
